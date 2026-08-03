@@ -12,6 +12,9 @@ MUSIC_DIR="$HOME/Music/Downloads"
 CONFIG_DIR="$HOME/.config/music-downloader"
 CONFIG_FILE="$CONFIG_DIR/config"
 
+YT_IDS=()
+AUDIO_ARGS=()
+
 mkdir -p "$MUSIC_DIR" "$CONFIG_DIR"
 
 # ── Dependency check ──────────────────────────────────────────────────────────
@@ -31,6 +34,50 @@ check_deps() {
         echo "  sudo apt install yt-dlp ffmpeg # Debian/Ubuntu"
         exit 1
     fi
+}
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+ffmpeg_has_encoder() {
+    local name="$1"
+    ffmpeg -hide_banner -encoders 2>/dev/null | awk -v n="$name" '
+        $2 == n { found = 1 }
+        END { exit !found }
+    '
+}
+
+get_audio_args() {
+    local fmt="$1"
+    case "$fmt" in
+        1 | flac)
+            AUDIO_ARGS=(--audio-format flac --audio-quality 0)
+            ;;
+        2 | opus)
+            if ffmpeg_has_encoder libopus; then
+                AUDIO_ARGS=(--audio-format opus --audio-quality 0)
+            else
+                echo -e "${RED}Tu ffmpeg no incluye el codificador OPUS (libopus).${NC}"
+                echo -e "${YELLOW}Instalalo con: sudo pacman -S ffmpeg  (Arch)  o  sudo apt install ffmpeg  (Debian/Ubuntu)${NC}"
+                echo -e "${YELLOW}Descargando en M4A en su lugar...${NC}"
+                AUDIO_ARGS=(--audio-format m4a --audio-quality 0)
+            fi
+            ;;
+        3 | mp3)
+            if ffmpeg_has_encoder libmp3lame; then
+                AUDIO_ARGS=(--audio-format mp3 --audio-quality 0)
+            else
+                echo -e "${RED}Tu ffmpeg no incluye el codificador MP3 (libmp3lame).${NC}"
+                echo -e "${YELLOW}Descargando en M4A en su lugar...${NC}"
+                AUDIO_ARGS=(--audio-format m4a --audio-quality 0)
+            fi
+            ;;
+        4 | m4a)
+            AUDIO_ARGS=(--audio-format m4a --audio-quality 0)
+            ;;
+        *)
+            AUDIO_ARGS=(--audio-format flac --audio-quality 0)
+            ;;
+    esac
 }
 
 # ── First-run config ─────────────────────────────────────────────────────────
@@ -96,19 +143,12 @@ download_yt_audio() {
     echo -n "Formato [1-4, default=1]: "
     read -r fmt
 
-    local extra_args=()
-    case "${fmt:-1}" in
-        1) extra_args=(-x --audio-format flac --audio-quality 0) ;;
-        2) extra_args=(-x --audio-format opus --audio-quality 0) ;;
-        3) extra_args=(-x --audio-format mp3 --audio-quality 0) ;;
-        4) extra_args=(-x --audio-format m4a --audio-quality 0) ;;
-        *) extra_args=(-x --audio-format flac --audio-quality 0) ;;
-    esac
+    get_audio_args "${fmt:-1}"
 
     echo -e "\n${GREEN}Descargando audio...${NC}"
     yt-dlp \
         --no-playlist \
-        -x "${extra_args[@]}" \
+        -x "${AUDIO_ARGS[@]}" \
         --embed-metadata \
         --embed-thumbnail \
         --convert-thumbnails jpg \
@@ -166,22 +206,31 @@ download_yt_video() {
 search_ytmusic() {
     local query="$1"
     local num_results="${2:-5}"
+    local sep=$'\t'
 
     echo -e "${YELLOW}Buscando en YouTube Music: ${query}${NC}"
     echo ""
 
-    local results
-    results=$(yt-dlp "ytsearch${num_results}:${query}" \
+    local entries=()
+    mapfile -t entries < <(yt-dlp "ytsearch${num_results}:${query}" \
         --flat-playlist \
-        --print "%(index)s) %(title)s — %(channel)s [%(duration_string)s]  %(id)s" \
-        2>/dev/null || true)
+        --print "%(id)s${sep}%(title)s${sep}%(channel)s${sep}%(duration_string)s" \
+        2>/dev/null)
 
-    if [[ -z "$results" ]]; then
+    if (( ${#entries[@]} == 0 )); then
         echo -e "${RED}No se encontraron resultados para: ${query}${NC}"
+        YT_IDS=()
         return 1
     fi
 
-    echo "$results"
+    YT_IDS=()
+    local i=1 entry id title channel dur
+    for entry in "${entries[@]}"; do
+        IFS=$'\t' read -r id title channel dur <<< "$entry"
+        YT_IDS+=("$id")
+        echo -e "  ${CYAN}${i}${NC}) ${title} — ${channel} [${dur}]"
+        ((i++))
+    done
     echo ""
 }
 
@@ -193,9 +242,16 @@ download_ytmusic_search() {
     echo ""
     search_ytmusic "$query" 5 || return
 
-    echo -n "Número de resultado a descargar [1-5, default=1]: "
+    echo -n "Número de resultado a descargar [1-${#YT_IDS[@]}, default=1]: "
     read -r selection
     selection="${selection:-1}"
+
+    if ! [[ "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > ${#YT_IDS[@]} )); then
+        echo -e "${RED}Selección inválida${NC}"
+        return
+    fi
+
+    local url="https://www.youtube.com/watch?v=${YT_IDS[$((selection - 1))]}"
 
     echo ""
     echo "Formatos de audio:"
@@ -206,20 +262,13 @@ download_ytmusic_search() {
     echo -n "Formato [1-4, default=1]: "
     read -r fmt
 
-    local extra_args=()
-    case "${fmt:-1}" in
-        1) extra_args=(-x --audio-format flac --audio-quality 0) ;;
-        2) extra_args=(-x --audio-format opus --audio-quality 0) ;;
-        3) extra_args=(-x --audio-format mp3 --audio-quality 0) ;;
-        4) extra_args=(-x --audio-format m4a --audio-quality 0) ;;
-        *) extra_args=(-x --audio-format flac --audio-quality 0) ;;
-    esac
+    get_audio_args "${fmt:-1}"
 
     echo -e "\n${GREEN}Descargando resultado #${selection}...${NC}"
     yt-dlp \
         --no-playlist \
-        "ytsearch${selection}:${query}" \
-        -x "${extra_args[@]}" \
+        "$url" \
+        -x "${AUDIO_ARGS[@]}" \
         --embed-metadata \
         --embed-thumbnail \
         --convert-thumbnails jpg \
@@ -240,7 +289,8 @@ download_yt_playlist() {
 
     local extra_args=()
     if [[ "$mode" == "audio" ]]; then
-        extra_args=(-x --audio-format flac --audio-quality 0)
+        get_audio_args flac
+        extra_args=(-x "${AUDIO_ARGS[@]}")
     else
         extra_args=(-f "bestvideo[height<=1080]+bestaudio/best" --merge-output-format mkv)
     fi
@@ -266,24 +316,19 @@ download_ytmusic_playlist_search() {
     read -r query
     [[ -z "$query" ]] && return
 
-    echo -e "\n${YELLOW}Buscando playlists: ${query}${NC}"
-    local results
-    results=$(yt-dlp "ytsearch10:${query} playlist" \
-        --flat-playlist \
-        --print "%(index)s) %(title)s — %(channel)s [%(playlist_count)s videos]  %(id)s" \
-        2>/dev/null || true)
+    echo ""
+    search_ytmusic "$query playlist" 10 || return
 
-    if [[ -z "$results" ]]; then
-        echo -e "${RED}No se encontraron playlists para: ${query}${NC}"
+    echo -n "Número de playlist a descargar [1-${#YT_IDS[@]}, default=1]: "
+    read -r selection
+    selection="${selection:-1}"
+
+    if ! [[ "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > ${#YT_IDS[@]} )); then
+        echo -e "${RED}Selección inválida${NC}"
         return
     fi
 
-    echo "$results"
-    echo ""
-
-    echo -n "Número de playlist a descargar [1-10, default=1]: "
-    read -r selection
-    selection="${selection:-1}"
+    local url="https://www.youtube.com/watch?v=${YT_IDS[$((selection - 1))]}"
 
     echo ""
     echo "  1) Descargar como audio (FLAC)"
@@ -295,20 +340,20 @@ download_ytmusic_playlist_search() {
     if [[ "${mode:-1}" == "2" ]]; then
         extra_args=(-f "bestvideo[height<=1080]+bestaudio/best" --merge-output-format mkv)
     else
-        extra_args=(-x --audio-format flac --audio-quality 0)
+        get_audio_args flac
+        extra_args=(-x "${AUDIO_ARGS[@]}")
     fi
 
     echo -e "\n${GREEN}Descargando playlist #${selection}...${NC}"
     yt-dlp \
-        "ytsearch${selection}:${query} playlist" \
-        --yes-playlist \
+        --no-playlist \
+        "$url" \
         "${extra_args[@]}" \
         --embed-metadata \
         --paths "$MUSIC_DIR" \
-        --output "%(playlist_index)s - %(title)s.%(ext)s" \
+        --output "%(title)s.%(ext)s" \
         --restrict-filenames \
-        --no-overwrites \
-        --no-post-overrides
+        --no-overwrites
     echo -e "${GREEN}¡Playlist descargada! Guardada en: $MUSIC_DIR${NC}"
 }
 
